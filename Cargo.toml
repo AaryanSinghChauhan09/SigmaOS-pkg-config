@@ -1,13 +1,13 @@
 [package]
-name = "sigmaos_pkg_config"
+name = "sigmaos-pkg-config"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
-description = "SigmaOS component: SigmaOS-pkg-config"
+description = "pkg-config-compatible .pc file query tool (--cflags/--libs/--modversion/--exists)"
 repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-pkg-config"
 license = "GPL-3.0-or-later"
-keywords = ["sigmaos", "os", "systems"]
+keywords = ["sigmaos", "os", "systems", "pkg-config"]
 categories = ["os"]
 publish = false
 
@@ -16,12 +16,16 @@ name = "sigmaos_pkg_config_lib"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "pkg-config"
+path = "src/main.rs"
+
 [dependencies]
 thiserror = "1.0"
-log = "0.4"
 
 [dev-dependencies]
 pretty_assertions = "1.4"
+tempfile = "3"
 
 [features]
 default = []

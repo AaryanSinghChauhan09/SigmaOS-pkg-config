@@ -1,0 +1,31 @@
+# AGENTS.md — SigmaOS-pkg-config
+
+## Build & Test
+
+```sh
+cargo build
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+## Rules
+
+- No unsafe code (`#![forbid(unsafe_code)]`).
+- No hardcoded secrets — env vars or secret manager only.
+- GPL-3.0-or-later. SigmaOS identity only.
+- Single `main` branch; tests follow AAA pattern.
+- Component manifest: `COMPONENT.toml`. Interconnect: `tools-sigmaos.sh`.
+- NO DEMO & NO STUB — real working code only.
+
+## Component notes
+
+- pkg-config-compatible `.pc` parser/resolver: `Name:`/`Version:` fields,
+  `key=value` variables, `${var}`/`${pcfiledir}` expansion, `Requires` /
+  `Requires.private` recursion (comma and whitespace separated, version
+  constraints `= != < <= > >=`), `--cflags/--libs/--static/--modversion/
+  --exists/--variable/--atleast-version/--exact-version/--print-requires`.
+- Search path: `PKG_CONFIG_PATH`, `PKG_CONFIG_LIBDIR`, then compiled-in
+  defaults; `*`/`?` glob expansion in path components.
+- System default dirs (`/usr/include`, `/usr/lib`, ...) filtered from
+  output like upstream pkg-config.

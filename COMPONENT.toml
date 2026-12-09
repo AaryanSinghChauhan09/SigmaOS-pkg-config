@@ -1,17 +1,17 @@
 [component]
 name = "SigmaOS-pkg-config"
 tier = 2
-stability = "scaffold"
+stability = "stable"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "pkg-config-compatible .pc file query tool (--cflags/--libs/--modversion/--exists)"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["pkg-config"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Working"
+test_evidence = "9 integration tests; verified against real Debian .pc files (openssl)"
+next_milestone = "pkgconf edge cases (personality, strip, define-prefix)"

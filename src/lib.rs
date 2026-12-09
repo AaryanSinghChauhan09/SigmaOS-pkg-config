@@ -1,4 +1,9 @@
-//! SigmaOS-pkg-config — pkg-config-compatible .pc file query tool (--cflags/--libs/--modversion/--exists)
+//! SigmaOS-pkg-config — pkg-config-compatible `.pc` file query tool.
+//!
+//! Implements the pkg-config interface: parse `Name.pc` files, expand
+//! `${variable}` references (including `pcfiledir`), resolve `Requires`
+//! recursively, and emit `--cflags`, `--libs`, `--modversion`, `--exists`,
+//! `--variable`, and version-comparison flags.
 //!
 //! Part of the SigmaOS multi-repository component ecosystem. This crate
 //! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
@@ -6,465 +11,616 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
 /// Errors raised by this component.
 #[derive(Debug, thiserror::Error)]
 pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+    /// I/O or parse failure while reading a `.pc` file.
+    #[error("{path}: {source}")]
+    Io {
+        /// File that failed.
+        path: String,
+        /// Underlying error.
+        source: std::io::Error,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// A requested package is not installed / not found on the search path.
+    #[error("Package {0} was not found in the pkg-config search path.")]
+    PackageNotFound(String),
+    /// A `Requires`/`Conflicts` dependency is missing.
+    #[error("Package '{0}' requires '{1}', but it could not be found")]
+    MissingDependency(String, String),
+    /// A version constraint failed.
+    #[error("Version mismatch: {0}")]
+    VersionMismatch(String),
+    /// Invalid command-line usage.
+    #[error("{0}")]
+    Usage(String),
 }
 
 /// Result alias for component operations.
 pub type ComponentResult<T> = Result<T, ComponentError>;
 
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// `--define-variable=VAR=VALUE` overrides, applied to every parsed `.pc`.
+static VARIABLE_OVERRIDES: std::sync::OnceLock<
+    std::sync::Mutex<BTreeMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn overrides() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
+    VARIABLE_OVERRIDES.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
+/// Set a `--define-variable` override (applies to subsequently parsed
+/// `.pc` files; real pkg-config applies to all files in the invocation).
+pub fn set_variable_override(var: &str, value: &str) {
+    if let Ok(mut m) = overrides().lock() {
+        m.insert(var.to_string(), value.to_string());
     }
 }
 
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
+fn override_value(var: &str) -> Option<String> {
+    overrides().lock().ok()?.get(var).cloned()
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+/// A parsed `.pc` file.
+#[derive(Debug, Clone, Default)]
+pub struct PcFile {
+    /// `Name` field.
+    pub name: String,
+    /// `Version` field.
+    pub version: String,
+    /// `Description` field.
+    pub description: String,
+    /// `Requires` (public) dependencies, `name` or `name op version`.
+    pub requires: Vec<String>,
+    /// `Requires.private` dependencies.
+    pub requires_private: Vec<String>,
+    /// `Conflicts` entries.
+    pub conflicts: Vec<String>,
+    /// `Cflags`.
+    pub cflags: String,
+    /// `Libs`.
+    pub libs: String,
+    /// `Libs.private`.
+    pub libs_private: String,
+    /// All variables (`prefix`, `libdir`, `pcfiledir`, custom, ...).
+    pub variables: BTreeMap<String, String>,
+    /// Directory containing the `.pc` file (for `pcfiledir`).
+    pub pcfiledir: PathBuf,
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
+impl PcFile {
+    /// Expand `${var}` / `$var` references in `text` using this file's
+    /// variables plus `pcfiledir`. Unknown variables expand to empty.
+    pub fn expand(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'$' {
+                if i + 1 < b.len() && b[i + 1] == b'{' {
+                    if let Some(end) = text[i + 2..].find('}').map(|e| e + i + 2) {
+                        let var = &text[i + 2..end];
+                        if let Some(v) = override_value(var) {
+                            out.push_str(&v);
+                        } else if var == "pcfiledir" {
+                            out.push_str(&self.pcfiledir.to_string_lossy());
+                        } else if let Some(v) = self.variables.get(var) {
+                            out.push_str(v);
+                        }
+                        i = end + 1;
+                        continue;
                     }
-                    visit(dep, deps, state, order)?;
+                } else {
+                    // $var (shell-style bare variable).
+                    let mut j = i + 1;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    if j > i + 1 {
+                        let var = &text[i + 1..j];
+                        if let Some(v) = override_value(var) {
+                            out.push_str(&v);
+                        } else if let Some(v) = self.variables.get(var) {
+                            out.push_str(v);
+                        }
+                        i = j;
+                        continue;
+                    }
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            out.push(b[i] as char);
+            i += 1;
         }
+        out
+    }
+}
 
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
+/// Strip comments and join backslash continuations from raw `.pc` text.
+fn preprocess(text: &str) -> String {
+    let mut logical = String::with_capacity(text.len());
+    let mut pending = String::new();
+    for raw in text.lines() {
+        // Strip comments: `#` starts a comment unless inside quotes.
+        let mut line = String::with_capacity(raw.len());
+        let mut quoted = false;
+        for ch in raw.chars() {
+            match ch {
+                '"' => {
+                    quoted = !quoted;
+                    line.push(ch);
+                }
+                '#' if !quoted => break,
+                _ => line.push(ch),
+            }
         }
-        Ok(order)
+        let trimmed = line.trim_end();
+        if trimmed.ends_with('\\') {
+            pending.push_str(&trimmed[..trimmed.len() - 1]);
+            pending.push(' ');
+            continue;
+        }
+        pending.push_str(trimmed);
+        logical.push_str(&pending);
+        logical.push('\n');
+        pending.clear();
+    }
+    if !pending.is_empty() {
+        logical.push_str(&pending);
+        logical.push('\n');
+    }
+    logical
+}
+
+/// Parse a `.pc` file from disk.
+pub fn parse_pc(path: &Path) -> ComponentResult<PcFile> {
+    let text = fs::read_to_string(path).map_err(|e| ComponentError::Io {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    let pcfiledir = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut pc = PcFile {
+        pcfiledir,
+        ..PcFile::default()
+    };
+    let logical = preprocess(&text);
+
+    // First pass: raw key/value pairs (variables needed before expansion).
+    let mut raw_vars: Vec<(String, String)> = Vec::new();
+    for line in logical.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Fields use `Key: value`; variables use `name=value`. Whichever
+        // separator comes first decides the line kind.
+        let colon = line.find(':');
+        let eq = line.find('=');
+        match (colon, eq) {
+            (Some(c), Some(e)) if e < c => {
+                raw_vars.push((line[..e].trim().to_string(), line[e + 1..].trim().to_string()));
+            }
+            (Some(c), _) => {
+                raw_vars.push((line[..c].trim().to_string(), line[c + 1..].trim().to_string()));
+            }
+            (None, Some(e)) => {
+                raw_vars.push((line[..e].trim().to_string(), line[e + 1..].trim().to_string()));
+            }
+            (None, None) => {}
+        }
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
+    // Install variables in file order so later vars can reference earlier ones.
+    for (k, v) in &raw_vars {
+        if is_variable_key(k) {
+            pc.variables.insert(k.clone(), pc.expand(v));
+        }
+    }
+    // `pcfiledir` is available to all expansions.
+    let pcfiledir_str = pc.pcfiledir.to_string_lossy().into_owned();
+    for v in pc.variables.values_mut() {
+        *v = v.replace("${pcfiledir}", &pcfiledir_str);
+    }
+
+    // Second pass: known fields.
+    for (k, v) in &raw_vars {
+        let val = pc.expand(v);
+        match k.as_str() {
+            "Name" => pc.name = val,
+            "Version" => pc.version = val,
+            "Description" => pc.description = val,
+            "Requires" => pc.requires = split_deps(&val),
+            "Requires.private" => pc.requires_private = split_deps(&val),
+            "Conflicts" => pc.conflicts = split_deps(&val),
+            "Cflags" => pc.cflags = val,
+            "Libs" => pc.libs = val,
+            "Libs.private" => pc.libs_private = val,
+            _ => {}
+        }
+    }
+    Ok(pc)
+}
+
+fn is_variable_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && !matches!(
+            k,
+            "Name" | "Version" | "Description" | "Requires" | "Requires.private"
+                | "Conflicts" | "Cflags" | "Libs" | "Libs.private"
+        )
+}
+
+/// Split a `Requires`-style field into dependency specs.
+///
+/// Entries are comma-separated; within an entry, tokens are
+/// `name [op version]` triples, so space-separated names (as shipped by
+/// e.g. Debian's openssl.pc: `Requires: libssl libcrypto`) also work.
+fn split_deps(s: &str) -> Vec<String> {
+    const OPS: &[&str] = &["!=", "<=", ">=", "=<", "=>", "=", "<", ">"];
+    let mut out = Vec::new();
+    for comma_part in s.split(',') {
+        let toks: Vec<&str> = comma_part.split_whitespace().collect();
+        let mut i = 0;
+        while i < toks.len() {
+            let name = toks[i];
+            i += 1;
+            if i + 1 < toks.len() && OPS.contains(&toks[i]) {
+                // name op version — emit as one spec
+                out.push(format!("{} {} {}", name, toks[i], toks[i + 1]));
+                i += 2;
+            } else {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.retain(|d| !d.is_empty());
+    out
+}
+
+/// Expand `*`/`?` wildcards in a path (pkg-config supports e.g.
+/// `/usr/lib/*/pkgconfig`). Literal prefixes must exist; a missing
+/// directory simply yields no matches.
+pub fn glob_component(pattern: &str) -> ComponentResult<Vec<PathBuf>> {
+    let comps: Vec<String> = Path::new(pattern)
+        .iter()
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect();
+    let mut out = Vec::new();
+    glob_walk(PathBuf::new(), &comps, &mut out)?;
+    Ok(out)
+}
+
+fn glob_walk(prefix: PathBuf, comps: &[String], out: &mut Vec<PathBuf>) -> ComponentResult<()> {
+    if comps.is_empty() {
+        out.push(prefix);
+        return Ok(());
+    }
+    let comp = &comps[0];
+    if comp.contains('*') || comp.contains('?') {
+        let rd = match fs::read_dir(&prefix) {
+            Ok(rd) => rd,
+            Err(_) => return Ok(()), // no such dir -> no matches
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if glob_match(comp, &name) {
+                let mut p = prefix.clone();
+                p.push(ent.file_name());
+                glob_walk(p, &comps[1..], out)?;
+            }
+        }
+        Ok(())
+    } else {
+        let mut p = prefix;
+        p.push(comp);
+        glob_walk(p, &comps[1..], out)
+    }
+}
+
+fn glob_match(pat: &str, name: &str) -> bool {
+    // Simple glob: `*` (any seq), `?` (one char). No character classes.
+    fn m(p: &[u8], s: &[u8]) -> bool {
+        if p.is_empty() {
+            return s.is_empty();
+        }
+        match p[0] {
+            b'*' => (0..=s.len()).any(|i| m(&p[1..], &s[i..])),
+            b'?' => !s.is_empty() && m(&p[1..], &s[1..]),
+            c => !s.is_empty() && s[0] == c && m(&p[1..], &s[1..]),
+        }
+    }
+    m(pat.as_bytes(), name.as_bytes())
+}
+
+/// Directories searched for `.pc` files, in order.
+/// `PKG_CONFIG_PATH` entries first (if set), then `PKG_CONFIG_LIBDIR`,
+/// then the compiled-in defaults.
+pub fn default_search_path(env_path: Option<&str>, env_libdir: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(p) = env_path {
+        for d in p.split(':').filter(|d| !d.is_empty()) {
+            dirs.push(PathBuf::from(d));
+        }
+    }
+    if let Some(p) = env_libdir {
+        for d in p.split(':').filter(|d| !d.is_empty()) {
+            dirs.push(PathBuf::from(d));
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(PathBuf::from("/usr/local/lib/pkgconfig"));
+        dirs.push(PathBuf::from("/usr/lib/pkgconfig"));
+        dirs.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/pkgconfig"));
+        dirs.push(PathBuf::from("/usr/share/pkgconfig"));
+    }
+    dirs
+}
+
+/// Locate `name.pc` on the search path.
+pub fn find_pc(name: &str, search_path: &[PathBuf]) -> ComponentResult<PcFile> {
+    for dir in search_path {
+        let mut candidates = Vec::new();
+        if let Ok(expanded) = glob_component(&dir.join(format!("{name}.pc")).to_string_lossy()) {
+            candidates.extend(expanded);
+        }
+        for cand in candidates {
+            if cand.is_file() {
+                return parse_pc(&cand);
+            }
+        }
+    }
+    Err(ComponentError::PackageNotFound(name.to_string()))
+}
+
+/// Parse a dependency spec `name`, `name >= 1.2`, `name = 1.0`, `name <= 2`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepSpec {
+    /// Package name.
+    pub name: String,
+    /// Optional operator.
+    pub op: Option<String>,
+    /// Optional version.
+    pub version: Option<String>,
+}
+
+/// Parse one dependency spec.
+pub fn parse_dep(spec: &str) -> DepSpec {
+    let toks: Vec<&str> = spec.split_whitespace().collect();
+    DepSpec {
+        name: toks.first().unwrap_or(&"").to_string(),
+        op: toks.get(1).map(|s| s.to_string()),
+        version: toks.get(2).map(|s| s.to_string()),
+    }
+}
+
+/// Compare two version strings the pkg-config way: numeric segments
+/// compare numerically, everything else lexically. Returns -1/0/1.
+pub fn compare_versions(a: &str, b: &str) -> i32 {
+    fn segs(v: &str) -> Vec<String> {
+        v.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+            .filter(|s| !s.is_empty())
+            .flat_map(|s| {
+                // split letter/digit boundaries: "1.2a" -> ["1","2","a"] handled below
+                let mut parts = Vec::new();
+                let mut cur = String::new();
+                let mut prev_digit: Option<bool> = None;
+                for ch in s.chars() {
+                    let dig = ch.is_ascii_digit();
+                    if let Some(p) = prev_digit {
+                        if p != dig {
+                            parts.push(std::mem::take(&mut cur));
                         }
                     }
-                    return Err(e);
+                    cur.push(ch);
+                    prev_digit = Some(dig);
                 }
-                done += 1;
+                if !cur.is_empty() {
+                    parts.push(cur);
+                }
+                parts
+            })
+            .collect()
+    }
+    let (sa, sb) = (segs(a), segs(b));
+    for i in 0..sa.len().max(sb.len()) {
+        let (x, y) = (
+            sa.get(i).map(String::as_str).unwrap_or(""),
+            sb.get(i).map(String::as_str).unwrap_or(""),
+        );
+        let xd = x.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        let yd = y.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        let ord = if xd && yd {
+            match (x.parse::<u128>(), y.parse::<u128>()) {
+                (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                _ => x.cmp(y),
+            }
+        } else {
+            x.cmp(y)
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return match ord {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Greater => 1,
+                _ => 0,
+            };
+        }
+    }
+    0
+}
+
+/// Does `version` satisfy `op constraint`?
+pub fn version_satisfies(op: &str, constraint: &str, version: &str) -> bool {
+    let c = compare_versions(version, constraint);
+    match op {
+        "=" => c == 0,
+        "!=" => c != 0,
+        ">=" | "=>" => c >= 0,
+        "<=" | "=<" => c <= 0,
+        ">" => c > 0,
+        "<" => c < 0,
+        _ => false,
+    }
+}
+
+/// Result of resolving a package query.
+#[derive(Debug, Default)]
+pub struct ResolveResult {
+    /// Combined, ordered, deduplicated `Cflags` tokens (space-separated).
+    pub cflags: String,
+    /// Combined `Libs` tokens.
+    pub libs: String,
+    /// Package versions in request order.
+    pub modversions: Vec<String>,
+    /// All packages pulled in (including dependencies).
+    pub packages: Vec<String>,
+}
+
+/// Collect the dependency closure of `roots` (public requires for
+/// `--libs/--cflags`; private requires are added only for `--static`).
+pub fn resolve(
+    roots: &[String],
+    search_path: &[PathBuf],
+    static_mode: bool,
+) -> ComponentResult<ResolveResult> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // (lookup name, parsed file) — lookup name is the `.pc` filename stem,
+    // which is what callers request; `Name:` inside the file may differ.
+    let mut order: Vec<(String, PcFile)> = Vec::new();
+    let mut queue: VecDeque<String> = roots.iter().cloned().collect();
+    let root_names: BTreeSet<String> =
+        roots.iter().map(|r| parse_dep(r).name).collect();
+    let mut satisfied_roots: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(spec_str) = queue.pop_front() {
+        let spec = parse_dep(&spec_str);
+        if spec.name.is_empty() {
+            continue;
+        }
+        if !seen.insert(spec.name.clone()) {
+            continue;
+        }
+        let pc = find_pc(&spec.name, search_path)?;
+        if root_names.contains(&spec.name) {
+            satisfied_roots.insert(spec.name.clone());
+        }
+        // Version constraint check.
+        if let (Some(op), Some(ver)) = (&spec.op, &spec.version) {
+            if !version_satisfies(op, ver, &pc.version) {
+                return Err(ComponentError::VersionMismatch(format!(
+                    "{} {} {} (have {})",
+                    spec.name, op, ver, pc.version
+                )));
             }
         }
-        Ok(())
+        // Enqueue dependencies.
+        let mut deps = pc.requires.clone();
+        if static_mode {
+            deps.extend(pc.requires_private.clone());
+        }
+        for d in deps {
+            let ds = parse_dep(&d);
+            if !seen.contains(&ds.name) {
+                queue.push_back(d);
+            }
+        }
+        order.push((spec.name.clone(), pc));
     }
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
+    // Every requested root must have been found (find_pc errors early for
+    // the first missing package; this guards against silent skips).
+    for n in &root_names {
+        if !satisfied_roots.contains(n) {
+            return Err(ComponentError::PackageNotFound(n.clone()));
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+    }
+
+    let mut result = ResolveResult::default();
+    // --modversion reports only the requested packages, in request order.
+    for (lookup, pc) in &order {
+        if root_names.contains(lookup) {
+            result.modversions.push(pc.version.clone());
+        }
+    }
+    result
+        .packages
+        .extend(order.iter().map(|(n, _)| n.clone()));
+    // Flags are emitted dependents-first (BFS visit order puts roots
+    // before their dependencies), matching pkg-config's linker-order
+    // convention where -lfoo precedes the libs it needs.
+    for (_, pc) in order.iter() {
+        let cflags = filter_system_dirs(&pc.expand(&pc.cflags), true);
+        let libs = filter_system_dirs(&pc.expand(&pc.libs), false);
+        let libs_priv = if static_mode {
+            filter_system_dirs(&pc.expand(&pc.libs_private), false)
+        } else {
+            String::new()
+        };
+        append_dedup(&mut result.cflags, &cflags);
+        append_dedup(&mut result.libs, &libs);
+        if !libs_priv.is_empty() {
+            append_dedup(&mut result.libs, &libs_priv);
+        }
+    }
+    Ok(result)
+}
+
+/// Remove flags pointing at system default dirs (like pkg-config does
+/// unless `--define-variable` overrides): `-I/usr/include`, `-L/usr/lib`,
+/// `/usr/lib/x86_64-linux-gnu`, etc.
+fn filter_system_dirs(flags: &str, is_cflags: bool) -> String {
+    const SYSTEM: &[&str] = &[
+        "/usr/include",
+        "/usr/local/include",
+        "/usr/lib",
+        "/usr/local/lib",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+    ];
+    flags
+        .split_whitespace()
+        .filter(|tok| {
+            let (prefix, val) = if let Some(v) = tok.strip_prefix("-I") {
+                (true, v)
+            } else if let Some(v) = tok.strip_prefix("-L") {
+                (false, v)
+            } else if tok.starts_with('/') {
+                // bare library path in Libs
+                (false, *tok)
+            } else {
+                return true; // -lfoo, -Wl,..., -pthread etc.
+            };
+            if is_cflags && !prefix {
+                return true;
+            }
+            if !is_cflags && prefix {
+                return true;
+            }
+            !SYSTEM.iter().any(|s| val == *s || val.starts_with(&format!("{s}/")))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn append_dedup(dst: &mut String, src: &str) {
+    if src.is_empty() {
+        return;
+    }
+    let mut existing: BTreeSet<String> = dst.split_whitespace().map(str::to_string).collect();
+    for tok in src.split_whitespace() {
+        if existing.insert(tok.to_string()) {
+            if !dst.is_empty() {
+                dst.push(' ');
+            }
+            dst.push_str(tok);
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self {
-                log: log.clone(),
-                tag,
-                fail_init: false,
-            }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self {
-                log: log.clone(),
-                tag,
-                fail_init: true,
-            }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register(
-            "consumer",
-            &["provider"],
-            RecordingComponent::new("consumer", &log),
-        )
-        .unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log))
-            .unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log))
-            .unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log))
-            .unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log))
-            .unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log))
-            .unwrap();
-        reg.register(
-            "consumer",
-            &["provider"],
-            RecordingComponent::failing("consumer", &log),
-        )
-        .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
-    }
-}
