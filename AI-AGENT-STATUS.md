@@ -12,7 +12,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Language:** rust · **Maturity:** Working
 - **Tests:** `tests/` present · **CI workflows:** 2
 - **Last commit:** feat: real pkg-config implementation (.pc parse, Requires resolution, flags) (2026-12-09)
-- **Working tree:** clean
+- **Working tree:** 1 uncommitted change(s)
 
 ## Connection status
 
