@@ -10,9 +10,9 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Description:** pkg-config-compatible .pc file query tool (--cflags/--libs/--modversion/--exists)
 - **Implementation:** Rust crate — 2 source file(s), ~855 LOC
 - **Language:** rust · **Maturity:** Working
-- **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** feat: real pkg-config implementation (.pc parse, Requires resolution, flags) (2026-12-09)
-- **Working tree:** 1 uncommitted change(s)
+- **Tests:** `tests/` present · **CI workflows:** 3
+- **Last commit:** docs: add current working and connection status (2026-12-12)
+- **Working tree:** clean
 
 ## Connection status
 
