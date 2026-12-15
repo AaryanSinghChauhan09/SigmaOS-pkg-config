@@ -149,7 +149,11 @@ fn missing_package_errors() {
 #[test]
 fn version_constraint_in_requires_enforced() {
     let dir = tmpdir();
-    write_pc(&dir, "need", "Name: need\nVersion: 1.0\nRequires: base >= 2.0\n");
+    write_pc(
+        &dir,
+        "need",
+        "Name: need\nVersion: 1.0\nRequires: base >= 2.0\n",
+    );
     write_pc(&dir, "base", "Name: base\nVersion: 1.5\n");
     let path = vec![dir];
     let e = pc::resolve(&["need".to_string()], &path, false).unwrap_err();

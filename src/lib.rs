@@ -44,9 +44,8 @@ pub enum ComponentError {
 pub type ComponentResult<T> = Result<T, ComponentError>;
 
 /// `--define-variable=VAR=VALUE` overrides, applied to every parsed `.pc`.
-static VARIABLE_OVERRIDES: std::sync::OnceLock<
-    std::sync::Mutex<BTreeMap<String, String>>,
-> = std::sync::OnceLock::new();
+static VARIABLE_OVERRIDES: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, String>>> =
+    std::sync::OnceLock::new();
 
 fn overrides() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
     VARIABLE_OVERRIDES.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
@@ -203,13 +202,22 @@ pub fn parse_pc(path: &Path) -> ComponentResult<PcFile> {
         let eq = line.find('=');
         match (colon, eq) {
             (Some(c), Some(e)) if e < c => {
-                raw_vars.push((line[..e].trim().to_string(), line[e + 1..].trim().to_string()));
+                raw_vars.push((
+                    line[..e].trim().to_string(),
+                    line[e + 1..].trim().to_string(),
+                ));
             }
             (Some(c), _) => {
-                raw_vars.push((line[..c].trim().to_string(), line[c + 1..].trim().to_string()));
+                raw_vars.push((
+                    line[..c].trim().to_string(),
+                    line[c + 1..].trim().to_string(),
+                ));
             }
             (None, Some(e)) => {
-                raw_vars.push((line[..e].trim().to_string(), line[e + 1..].trim().to_string()));
+                raw_vars.push((
+                    line[..e].trim().to_string(),
+                    line[e + 1..].trim().to_string(),
+                ));
             }
             (None, None) => {}
         }
@@ -248,11 +256,19 @@ pub fn parse_pc(path: &Path) -> ComponentResult<PcFile> {
 
 fn is_variable_key(k: &str) -> bool {
     !k.is_empty()
-        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
         && !matches!(
             k,
-            "Name" | "Version" | "Description" | "Requires" | "Requires.private"
-                | "Conflicts" | "Cflags" | "Libs" | "Libs.private"
+            "Name"
+                | "Version"
+                | "Description"
+                | "Requires"
+                | "Requires.private"
+                | "Conflicts"
+                | "Cflags"
+                | "Libs"
+                | "Libs.private"
         )
 }
 
@@ -433,8 +449,16 @@ pub fn compare_versions(a: &str, b: &str) -> i32 {
             sa.get(i).map(String::as_str).unwrap_or(""),
             sb.get(i).map(String::as_str).unwrap_or(""),
         );
-        let xd = x.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
-        let yd = y.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        let xd = x
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false);
+        let yd = y
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false);
         let ord = if xd && yd {
             match (x.parse::<u128>(), y.parse::<u128>()) {
                 (Ok(nx), Ok(ny)) => nx.cmp(&ny),
@@ -493,8 +517,7 @@ pub fn resolve(
     // which is what callers request; `Name:` inside the file may differ.
     let mut order: Vec<(String, PcFile)> = Vec::new();
     let mut queue: VecDeque<String> = roots.iter().cloned().collect();
-    let root_names: BTreeSet<String> =
-        roots.iter().map(|r| parse_dep(r).name).collect();
+    let root_names: BTreeSet<String> = roots.iter().map(|r| parse_dep(r).name).collect();
     let mut satisfied_roots: BTreeSet<String> = BTreeSet::new();
 
     while let Some(spec_str) = queue.pop_front() {
@@ -547,9 +570,7 @@ pub fn resolve(
             result.modversions.push(pc.version.clone());
         }
     }
-    result
-        .packages
-        .extend(order.iter().map(|(n, _)| n.clone()));
+    result.packages.extend(order.iter().map(|(n, _)| n.clone()));
     // Flags are emitted dependents-first (BFS visit order puts roots
     // before their dependencies), matching pkg-config's linker-order
     // convention where -lfoo precedes the libs it needs.
@@ -603,7 +624,9 @@ fn filter_system_dirs(flags: &str, is_cflags: bool) -> String {
             if !is_cflags && prefix {
                 return true;
             }
-            !SYSTEM.iter().any(|s| val == *s || val.starts_with(&format!("{s}/")))
+            !SYSTEM
+                .iter()
+                .any(|s| val == *s || val.starts_with(&format!("{s}/")))
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -623,4 +646,3 @@ fn append_dedup(dst: &mut String, src: &str) {
         }
     }
 }
-

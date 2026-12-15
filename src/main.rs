@@ -138,7 +138,10 @@ fn main() -> ExitCode {
             match pc::find_pc(pkg, &search) {
                 Ok(p) if pc::version_satisfies("=", v, &p.version) => {}
                 Ok(p) => {
-                    eprintln!("Requested '{pkg} = {v}' but version of {pkg} is {}", p.version);
+                    eprintln!(
+                        "Requested '{pkg} = {v}' but version of {pkg} is {}",
+                        p.version
+                    );
                     all_found = false;
                 }
                 Err(_) => {
@@ -226,4 +229,3 @@ fn main() -> ExitCode {
     }
     ExitCode::SUCCESS
 }
-
