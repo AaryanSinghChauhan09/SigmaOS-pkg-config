@@ -1,6 +1,6 @@
 //! pkg-config — SigmaOS pkg-config-compatible `.pc` query tool.
 
-use sigmaos_pkg_config_lib as pc;
+use sigmaos_pkg_config_lib::{self as pc, ComponentError};
 use std::process::ExitCode;
 
 struct Opts {
@@ -113,51 +113,35 @@ fn main() -> ExitCode {
     let search = pc::default_search_path(env_path.as_deref(), env_libdir.as_deref());
     let static_mode = opts.static_mode;
 
-    // Per-package version checks.
+    // Per-package version checks — upstream reports these silently
+    // (exit status only), regardless of --print-errors.
     let mut all_found = true;
     for pkg in &opts.packages {
         for v in &opts.atleast {
             match pc::find_pc(pkg, &search) {
                 Ok(p) if pc::version_satisfies(">=", v, &p.version) => {}
-                Ok(p) => {
-                    eprintln!(
-                        "Requested '{pkg} >= {v}' but version of {pkg} is {}",
-                        p.version
-                    );
-                    all_found = false;
-                }
-                Err(_) => {
-                    if !opts.silence_errors {
-                        eprintln!("Package {pkg} was not found in the pkg-config search path.");
-                    }
-                    all_found = false;
-                }
+                _ => all_found = false,
             }
         }
         for v in &opts.exact {
             match pc::find_pc(pkg, &search) {
                 Ok(p) if pc::version_satisfies("=", v, &p.version) => {}
-                Ok(p) => {
-                    eprintln!(
-                        "Requested '{pkg} = {v}' but version of {pkg} is {}",
-                        p.version
-                    );
-                    all_found = false;
-                }
-                Err(_) => {
-                    if !opts.silence_errors {
-                        eprintln!("Package {pkg} was not found in the pkg-config search path.");
-                    }
-                    all_found = false;
-                }
+                _ => all_found = false,
             }
         }
     }
     if !all_found {
         return ExitCode::from(1);
     }
-    if opts.exists {
-        // --exists only: succeed if all packages found.
+    // --exists alone is a silent status check; combined with output
+    // options the normal resolution path reports errors itself.
+    let wants_output = opts.cflags
+        || opts.libs
+        || opts.modversion
+        || opts.variable.is_some()
+        || opts.print_requires
+        || opts.print_requires_private;
+    if opts.exists && !wants_output {
         for pkg in &opts.packages {
             if pc::find_pc(pkg, &search).is_err() {
                 return ExitCode::from(1);
@@ -170,62 +154,107 @@ fn main() -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             if !opts.silence_errors {
-                eprintln!("pkg-config: {e}");
+                print_resolve_error(&e);
             }
             return ExitCode::from(1);
         }
     };
 
-    let mut out_lines: Vec<String> = Vec::new();
+    // pkg-config output sections, in order: modversion, variable,
+    // print-requires, print-requires-private; cflags/libs are suppressed
+    // whenever any of those informational options is given.
+    let informational = opts.modversion
+        || opts.variable.is_some()
+        || opts.print_requires
+        || opts.print_requires_private;
+    let mut out = String::new();
     if opts.modversion {
-        out_lines.push(result.modversions.join(" "));
+        for v in &result.modversions {
+            out.push_str(v);
+            out.push('\n');
+        }
     }
     if let Some(var) = &opts.variable {
-        // Print variable for each requested package, in order.
+        // One value per requested package, space-joined like upstream.
         let mut vals = Vec::new();
         for pkg in &opts.packages {
             match pc::find_pc(pkg, &search) {
                 Ok(p) => vals.push(p.variables.get(var).cloned().unwrap_or_default()),
                 Err(e) => {
                     if !opts.silence_errors {
-                        eprintln!("pkg-config: {e}");
+                        print_find_error(&e);
                     }
                     return ExitCode::from(1);
                 }
             }
         }
-        out_lines.push(vals.join(" "));
+        out.push_str(&vals.join(" "));
+        out.push('\n');
     }
-    if opts.cflags && !result.cflags.is_empty() {
-        out_lines.push(result.cflags.clone());
+    if opts.print_requires {
+        for d in &result.requires_public {
+            out.push_str(d);
+            out.push('\n');
+        }
     }
-    if opts.libs && !result.libs.is_empty() {
-        out_lines.push(result.libs.clone());
+    if opts.print_requires_private {
+        for d in &result.requires_private {
+            out.push_str(d);
+            out.push('\n');
+        }
     }
-    if opts.print_requires || opts.print_requires_private {
-        let mut reqs = Vec::new();
-        for pkg in &opts.packages {
-            if let Ok(p) = pc::find_pc(pkg, &search) {
-                if opts.print_requires {
-                    reqs.extend(p.requires.clone());
-                }
-                if opts.print_requires_private {
-                    reqs.extend(p.requires_private.clone());
+    if !informational && (opts.cflags || opts.libs) {
+        // Flags print space-separated with a trailing space, cflags
+        // first then libs, on a single line (empty result -> bare '\n').
+        let mut line = String::new();
+        if opts.cflags {
+            for tok in result.cflags.split_whitespace() {
+                line.push_str(tok);
+                line.push(' ');
+            }
+        }
+        if opts.libs {
+            for tok in result.libs.split_whitespace() {
+                line.push_str(tok);
+                line.push(' ');
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    print!("{out}");
+    ExitCode::SUCCESS
+}
+
+/// pkg-config's not-found diagnostic (three lines, stderr).
+fn print_not_found(name: &str, required_by: &str) {
+    eprintln!("Package {name} was not found in the pkg-config search path.");
+    eprintln!("Perhaps you should add the directory containing `{name}.pc'");
+    eprintln!("to the PKG_CONFIG_PATH environment variable");
+    eprintln!("Package '{name}', required by '{required_by}', not found");
+}
+
+fn print_find_error(e: &ComponentError) {
+    match e {
+        ComponentError::PackageNotFound(name) => print_not_found(name, "virtual:world"),
+        ComponentError::PackageNotFoundIn { name, required_by } => {
+            print_not_found(name, required_by)
+        }
+        ComponentError::PackagesNotFound(list) => {
+            // Upstream prints the search-path hint once (with the first
+            // missing package) then one "required by" line per package.
+            for (i, (name, by)) in list.iter().enumerate() {
+                if i == 0 {
+                    print_not_found(name, by);
+                } else {
+                    eprintln!("Package '{name}', required by '{by}', not found");
                 }
             }
         }
-        // dedup preserve order
-        let mut seen = std::collections::BTreeSet::new();
-        reqs.retain(|r| seen.insert(r.clone()));
-        out_lines.push(reqs.join(" "));
+        other => eprintln!("pkg-config: {other}"),
     }
-    // Default (no output flags): behave like --libs --cflags? Real
-    // pkg-config errors; emulate by printing nothing extra.
-    if out_lines.is_empty() && !opts.exists {
-        // Nothing requested beyond resolution — succeed silently.
-    }
-    for l in out_lines {
-        println!("{l}");
-    }
-    ExitCode::SUCCESS
+}
+
+fn print_resolve_error(e: &ComponentError) {
+    print_find_error(e);
 }

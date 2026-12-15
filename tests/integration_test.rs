@@ -116,7 +116,7 @@ fn version_compare_and_constraints() {
     assert_eq!(pc::compare_versions("2.0", "2.0"), 0);
     assert!(pc::version_satisfies(">=", "1.0", "1.2"));
     assert!(!pc::version_satisfies("=", "1.0", "1.2"));
-    assert!(pc::version_satisfies("<", "2.0", "10.0") == false);
+    assert!(!pc::version_satisfies("<", "2.0", "10.0"));
 }
 
 #[test]
@@ -131,10 +131,13 @@ fn system_dirs_filtered() {
     );
     let path = vec![dir];
     let r = pc::resolve(&["sys".to_string()], &path, false).unwrap();
-    assert!(!r.libs.contains("/usr/lib"));
+    // -L/usr/lib is a system dir (exact match); the bare .so path and
+    // /opt dir are kept, matching upstream pkg-config.
+    assert!(!r.libs.split_whitespace().any(|t| t == "-L/usr/lib"));
     assert!(r.libs.contains("-L/opt/sys/lib"));
     assert!(r.libs.contains("-lsys"));
-    assert!(!r.cflags.contains("/usr/include"));
+    assert!(r.libs.contains("/usr/lib/x86_64-linux-gnu/libz.so"));
+    assert!(!r.cflags.split_whitespace().any(|t| t == "-I/usr/include"));
     assert!(r.cflags.contains("-I/opt/sys/include"));
 }
 
@@ -143,7 +146,7 @@ fn missing_package_errors() {
     let dir = tmpdir();
     let path = vec![dir];
     let e = pc::resolve(&["ghost".to_string()], &path, false).unwrap_err();
-    assert!(e.to_string().contains("ghost"));
+    assert!(matches!(e, pc::ComponentError::PackagesNotFound(_)));
 }
 
 #[test]
