@@ -29,3 +29,7 @@ cargo fmt --check
   defaults; `*`/`?` glob expansion in path components.
 - System default dirs (`/usr/include`, `/usr/lib`, ...) filtered from
   output like upstream pkg-config.
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-pkg-config-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
