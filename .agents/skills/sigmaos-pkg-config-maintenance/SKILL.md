@@ -1,6 +1,6 @@
 ---
 name: sigmaos-pkg-config-maintenance
-description: Maintain SigmaOS-pkg-config (system): pkg-config-compatible .pc file query tool (--cflags/--libs/--modversion/--exists)
+description: "Maintain SigmaOS-pkg-config (system): pkg-config-compatible .pc file query tool (--cflags/--libs/--modversion/--exists)"
 ---
 
 # SigmaOS-pkg-config Maintenance & Parity Skill
