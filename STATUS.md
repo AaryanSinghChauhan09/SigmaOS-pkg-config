@@ -29,3 +29,16 @@
 
 See `AGENTS.md` — it is the authoritative rule set (build/test gates, no-unsafe, AAA tests,
 GPL-3.0-or-later, SigmaOS identity, no upstream references, fail-fast, secure defaults).
+
+<!-- sigmaos-whats-next:begin -->
+
+## What's next
+
+- **Declared maturity:** `Implemented`
+- **Next milestone:** pkgconf edge cases (personality, strip, define-prefix); exotic multi-root lib ordering
+- **Test evidence:** 9 integration tests; 87/88 differential cases byte-identical vs Debian pkg-config 1.8.1 (real .pc corpus + synthetic Requires.private/--static matrix)
+- Declared next milestone: pkgconf edge cases (personality, strip, define-prefix); exotic multi-root lib ordering
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
+<!-- sigmaos-whats-next:end -->
