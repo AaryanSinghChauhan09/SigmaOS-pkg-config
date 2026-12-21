@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-pkg-config
 - **Description:** pkg-config-compatible .pc file query tool (--cflags/--libs/--modversion/--exists)
-- **Implementation:** Rust crate — 2 source file(s), ~1118 LOC
+- **Implementation:** Rust — 3 source file(s), ~1282 LOC + 1 shell script(s), ~8 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
-- **Last commit:** docs(contributing): replace stub with fleet-standard guide (2026-12-21)
+- **Last commit:** docs(skill): fill maintenance status fields from STATUS.md (2026-12-21)
 - **Working tree:** clean
 
 ## Connection status
