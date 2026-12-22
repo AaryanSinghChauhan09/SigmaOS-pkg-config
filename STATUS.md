@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  pkg-config
+- Provides:  `pkg-config`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
