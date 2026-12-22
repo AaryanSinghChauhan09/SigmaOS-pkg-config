@@ -6,7 +6,7 @@ pkg-config-compatible .pc file query tool (--cflags/--libs/--modversion/--exists
 - **Engine:** pkg-config
 - **Tier:** 2
 - **Language:** Rust
-- **Provides:** component
+- **Provides:** `pkg-config`
 
 Part of the [SigmaOS](https://github.com/AaryanSinghChauhan09/SigmaOS)
 multi-repository component ecosystem.
