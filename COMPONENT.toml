@@ -8,7 +8,7 @@ description = "pkg-config-compatible .pc file query tool (--cflags/--libs/--modv
 upstream = []
 
 [contract]
-provides = ["pkg-config"]
+provides = ["pkg-config", "sigmaos-pkg-config"]
 depends_on = []
 
 [maturity]
