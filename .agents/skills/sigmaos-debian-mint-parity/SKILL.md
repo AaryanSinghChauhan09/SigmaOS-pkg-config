@@ -11,7 +11,7 @@ Apply this skill when aligning `SigmaOS-pkg-config` (`Package Management & Distr
 
 - **Debian Benchmark:** Debian `trixie` `dpkg`, `apt` 3.0 EDSP, `deb822` `.sources` with `signed-by=`, `sbuild`, `lintian`, and `SOURCE_DATE_EPOCH`
 - **Linux Mint Benchmark:** Linux Mint `mintupdate` safety levels, `apt-mint` policy pinning, and `mintinstall` curated catalog UX
-- **Contract:** `provides`: `pkg-config` · `depends_on`: none
+- **Contract:** `provides`: `pkg-config`, `sigmaos-pkg-config` · `depends_on`: none
 
 ## 2. Packaging, FHS & Identity Rules
 
