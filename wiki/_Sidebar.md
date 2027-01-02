@@ -1,6 +1,7 @@
 ## SigmaOS-pkg-config
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-pkg-config — Development Plan
 - [pkg-config_Wiki](pkg-config_Wiki.md) — SigmaOS-pkg-config Component Wiki
 
 ## Fleet
