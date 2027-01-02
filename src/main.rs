@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! pkg-config — SigmaOS pkg-config-compatible `.pc` query tool.
 
 use sigmaos_pkg_config_lib::{self as pc, ComponentError};
