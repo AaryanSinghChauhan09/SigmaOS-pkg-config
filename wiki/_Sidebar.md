@@ -1,6 +1,6 @@
 ## SigmaOS-pkg-config
 
-- [Home](Home.md) — SigmaOS-pkg-config Wiki
+- [Home](Home.md)
 - [pkg-config_Wiki](pkg-config_Wiki.md) — SigmaOS-pkg-config Component Wiki
 
 ## Fleet

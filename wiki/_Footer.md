@@ -1,0 +1,1 @@
+**SigmaOS-pkg-config** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-pkg-config) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-pkg-config/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
